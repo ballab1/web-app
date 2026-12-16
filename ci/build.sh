@@ -8,6 +8,7 @@ function main()
     local -r shortopts='hbceu'
     local params="$(getopt --longoptions "${longopts}" --options "${shortopts}" --name "$PROGRAM_NAME" -- "$@")" || usage $?
     eval set -- "$params"
+    local -r kaniko_args="${ROOT_DIR}/kaniko.args"
 
     while true; do
         [ -z "${1:-}" ] && continue
@@ -17,18 +18,23 @@ function main()
                 shift 1
                 ;;
             -b|--build)
-                ci::kaniko_build 2>&1 | tee "${ROOT_DIR}/kaniko-build.log"
+                [ ! -e "$kaniko_args" ] && ci::set_dot_env
+                ci::build 'native' "${PROGRAM_DIR}/.env" | tee "$kaniko_args"
                 shift 1
+                source "$kaniko_args"
                 exit
                 ;;
             -c|--docker_compose)
+                [ ! -e "$kaniko_args" ] && ci::set_dot_env
                 ci::docker_compose 2>&1 | tee "${ROOT_DIR}/docker-compose.log"
                 shift 1
                 exit
                 ;;
             -e|--env)
                 ci::set_dot_env
+                ci::build 'native' "${PROGRAM_DIR}/.env" > "$kaniko_args" 2>&1
                 shift 1
+                [ -e "$kaniko_args" ] && rm "$kaniko_args"
                 exit
                 ;;
             -u|--update)
@@ -65,14 +71,14 @@ function usage()
 
 #--------------------------------------------------------------------------------
 
+PGM_DIR="$(dirname "$(which "$0")")"
+
 if [ -e ci.bashlib ]; then
   source ci.bashlib
 elif [ -e ci/ci.bashlib ]; then
-  cd ci
-  source ci.bashlib
-elif [ -e "$(dirname "$0")/ci.bashlib" ]; then
-  cd "$(dirname "$0")"
-  source ci.bashlib
+  source ci/ci.bashlib
+elif [ "${PGM_DIR:-}" ] && [ -e "${PGM_DIR}/ci.bashlib" ]; then
+  source "${PGM_DIR}/ci.bashlib"
 else
   echo 'cannot execute this script from current directory'
   exit

@@ -1,8 +1,79 @@
 #!/bin/echo 'This script cannot be executabled directly. Please source from another script'
 
-#################################################################################
+#--------------------------------------------------------------------------------#
 #  functions for 'ci'
-#################################################################################
+#--------------------------------------------------------------------------------#
+
+KANIKO_IMAGE="${DOCKER_REGISTRY}gcr.io/kaniko-project/executor:v1.24.0.debug"
+
+
+#--------------------------------------------------------------------------------
+function ci::build() {
+
+    {
+        ci::build_cmd "${1:-$DOCKER}"
+        ci::build_args "${2:-${CONTEXT}/.env}"
+        ci::build_params
+    }  | awk '{a[NR]=$0} END{print a[1]" \\"; for(i=2;i<NR;i++)print "  "a[i]" \\"; if(NR>1)print "  "a[NR]}'  2>&1
+}
+
+#--------------------------------------------------------------------------------
+function ci::build_args() {
+
+    local -r context="${1:-${CONTEXT}/.env}"
+
+    sed -E -e 's|^([^#=]+)=.*$|\1|' -e '/^(\s*#.*)*$/d' "$context" | \
+    while read -r param; do
+        printf '%s %s \n' '--build-arg' "'$param=$(ci::print_arg "$param")'"
+    done
+}
+
+#--------------------------------------------------------------------------------
+function ci::build_cmd() {
+
+    if [ "$1" = 'iskaniko' ]; then
+        echo '/kaniko/executor'
+    else
+        # have to create a copy of DOCKER_SECRET
+        # because some local environment permissions prevent access to original file
+        trap ci::exit_handler EXIT
+
+        printf '%s \n' 'docker run ' \
+                       '--rm' \
+                       "--volume '${WORKSPACE}:${WORKSPACE}'" \
+                       "--user '0:$GID'"
+        if [ -f ~/.docker/config.json ]; then
+            cp ~/.docker/config.json "$DOCKER_SECRET"
+            printf '%s \n' "--volume '${DOCKER_SECRET}:/kaniko/.docker/config.json:ro'"
+        fi
+        printf '%s \n' "'${KANIKO_IMAGE}'"
+    fi
+}
+
+#--------------------------------------------------------------------------------
+function ci::build_params() {
+    printf '%s \n' \
+       '--cache=false' \
+       '--insecure' \
+       '--skip-tls-verify' \
+       '--verbosity info' \
+       "--context 'dir://$WORKSPACE'" \
+       "--destination '$TARGET'" \
+       "--dockerfile '$CONTEXT/Dockerfile'" \
+       '--insecure' \
+       '--insecure-pull' \
+       "--label 'container.build.time=$CONTAINER_BUILD_TIME'" \
+       "--label 'container.fingerprint=$CONTAINER_FINGERPRINT'" \
+       "--label 'container.git.commit=$CONTAINER_GIT_COMMIT'" \
+       "--label 'container.git.refs=$CONTAINER_GIT_REFS'" \
+       "--label 'container.git.url=$CONTAINER_GIT_URL'" \
+       "--label 'container.origin=$CONTAINER_ORIGIN'" \
+       "--label 'container.original.name=$CONTAINER_NAME'" \
+       "--label 'container.os=$CONTAINER_OS'" \
+       "--label 'container.parent=$FROM_BASE'" \
+       "--label 'container.build.host=$CONTAINER_BUILD_HOST'"
+}
+
 #--------------------------------------------------------------------------------
 function ci::checkForJQ()
 {
@@ -10,23 +81,33 @@ function ci::checkForJQ()
          return "$USE_JQ"
 
      elif [ "$(which jq)" ]; then
-        local -i status
-        grep -qsE '^\s*FROM_BASE:\s+' "$PROJECT_SETTINGS" && status=$? || status=$?
-        USE_JQ="$status"
+        [ "$(command -v jq)" ] || ci::die "jq: command not found. Please install 'jq' and continue..."
+        [ "$(command -v pip)" ] || ci::die "pip: command not found. Please install 'pip' and continue..."
+        [ "$(pip list 2>/dev/null | awk '/PyYAML/ {print $2}')" ] || ci::die "PyYAML => 5.3.1 not found. Please install PyYAML and continue..."
+        USE_JQ=1
 
     else
-        USE_JQ=-1
+        local -i status
+        grep -qsE '^\s*FROM_BASE=' "$PROJECT_SETTINGS" && status=$? || status=$?
+        if [ "${status:-0}" -ne 0 ]; then
+            USE_JQ=1
+        else
+            USE_JQ=0
+            PROJECT_JSON="$(grep -E '^\s*[^#]' "$PROJECT_SETTINGS")"
+            [ "$PROJECT_JSON" ] || ci::die "Unable to read $PROJECT_SETTINGS - perhaps it is not a valid YAML or ini file."
+        fi
     fi
+
     return 0
 }
 #--------------------------------------------------------------------------------
 function ci::docker_compose()
 {
     local TARGET="$(grep -E '^TARGET=' .env | cut -d '=' -f 2 | sed -e "s|'||g")"
-    local PREVIOUS="$(grep -E '^#PREVIOUS=' project.settings | awk '{print substr($0,11)}')"  # substr($0,10) renmoves '#PREVIOUS='
+    local PREVIOUS="$(grep -E '^#PREVIOUS=' "${PROJECT_SETTINGS}" | awk '{print substr($0,11)}')"  # substr($0,10) renmoves '#PREVIOUS='
     eval "PREVIOUS=$($PREVIOUS)"
 
-    docker-compose -f docker-compose.yml build || exit
+    docker compose -f "${CONTEXT}/docker-compose.yml" build || exit
     docker push "$TARGET" || exit
     if [ "${#PREVIOUS}" -gt 0 ] && [ "$PREVIOUS" != "$TARGET" ]; then
         echo "docker-utilities delete --no_confirm_delete '$PREVIOUS"
@@ -34,7 +115,8 @@ function ci::docker_compose()
         echo "docker rmi '$PREVIOUS'"
         docker rmi "$PREVIOUS" ||:
         # update running image
-        local UPDATE_TAG="$(grep -E '^#UPDATE_TAG=' project.settings | awk '{print substr($0,13)}'| sed 's|${TARGET}|'"${TARGET}"'|' )"
+        #shellcheck disable=SC2016
+        local UPDATE_TAG="$(grep -E '^#UPDATE_TAG=' "${PROJECT_SETTINGS}" | awk '{print substr($0,13)}'| sed 's|${TARGET}|'"${TARGET}"'|' )"
         echo "$UPDATE_TAG"
         echo "$($UPDATE_TAG)"
     fi
@@ -49,70 +131,27 @@ function ci::die()
 }
 
 #--------------------------------------------------------------------------------
+function ci::exit_handler() {
+    # ensure we delete any files created
+    [ -f "$DOCKER_SECRET" ] && rm "$DOCKER_SECRET"
+}
+
+#--------------------------------------------------------------------------------
 function ci::exportParam()
 {
     local -r param="${1:?}"
 
     [ -z "${!param:-}" ] || return
+    [ "${param}" = 'USER_ID' ] && return
 
-    if [ "${USE_JQ:-1}" -eq 0 ]; then
-      #YAML file version
-        eval "export ${param}=$(jq -r '.env.'"$param" <<< "$PROJECT_JSON")"
+    local val
+    if [ "${USE_JQ:-1}" -eq 1 ]; then
+        [ "${ENV_JSON:-}" ] && val="$(jq -r '.'"$param" <<< "$ENV_JSON")"
     else
       #INI file version
-        eval "export $(grep -E "^${param}=" "$PROJECT_SETTINGS")"
+        val="$(grep -E "^${param}[=:]" "$PROJECT_SETTINGS" | sed -E -e 's|[:=]\s*(.*)$|\1|g')"
     fi
-}
-
-#--------------------------------------------------------------------------------
-#shellcheck disable=SC2120
-function ci::getLatest()
-{
-    local -r repo="${1:-}"
-
-    if [ -z "${repo:-}" ]; then
-        git rev-parse HEAD | awk '{print substr($1,1,10)}'
-    else
-        git ls-remote "$repo" HEAD | awk '{print substr($1,1,10)}'
-    fi
-}
-
-#--------------------------------------------------------------------------------
-function ci::getProjectParams()
-{
-    if [ "${USE_JQ:-1}" -eq 0 ]; then
-      #YAML file version
-        # return just the names of the STATIC environment variables  (any without '$')
-        local key jqCmd
-        while read -r key; do
-            # shellcheck disable=SC2016
-            jqCmd="$(printf '.env.%s|test("%s|%s")' "$key" '\\$\\{' '\\$\\(' )"
-            [ "$(jq -r "$jqCmd" <<< "$PROJECT_JSON")" = 'false' ] && echo "$key"
-        done < <(jq -r '.env|keys[]' <<< "$PROJECT_JSON")
-    else
-      #INI file version
-        # return just the names of the STATIC environment variables  (any without '$')
-        grep -vE '^\s*#|^\s*$' "$PROJECT_SETTINGS" | grep -Ev '\$\{|\$\(' | sed -E -e 's|^([^#=]+)=.*$|\1|'
-    fi
-}
-
-#--------------------------------------------------------------------------------
-function ci::getReplaceableParams()
-{
-    if [ "${USE_JQ:-1}" -eq 0 ]; then
-      #YAML file version
-        # return just the names of the DYNAMIC environment variables  (any with '$')
-        local key jqCmd
-        while read -r key; do
-            # shellcheck disable=SC2016
-            jqCmd="$(printf '.env.%s|test("%s|%s")' "$key" '\\$\\{' '\\$\\(' )"
-            [ "$(jq -r "$jqCmd" <<< "$PROJECT_JSON")" = 'true' ] && echo "$key"
-        done < <(jq -r '.env|keys[]' <<< "$PROJECT_JSON")
-    else
-      #INI file version
-        # return just the names of the DYNAMIC environment variables  (any with '$')
-        grep -vE '^\s*#|^\s*$' "$PROJECT_SETTINGS" | grep -E '\$\{|\$\(' | sed -E -e 's|^([^#=]+)=.*$|\1|'
-    fi
+    [ "${val:-}" ] && [ "${val:-null}" != 'null' ] && eval "export ${param}=${val}"
 }
 
 #--------------------------------------------------------------------------------
@@ -137,6 +176,58 @@ function ci::gitBranch()
 }
 
 #--------------------------------------------------------------------------------
+#shellcheck disable=SC2120
+function ci::getLatest()
+{
+    local -r repo="${1:-}"
+
+    if [ -z "${repo:-}" ]; then
+        git rev-parse HEAD | awk '{print substr($1,1,8)}'
+    else
+        git ls-remote "$repo" HEAD | awk '{print substr($1,1,8)}'
+    fi
+}
+
+#--------------------------------------------------------------------------------
+function ci::getProjectParams()
+{
+    if [ "${USE_JQ:-1}" -eq 1 ]; then
+        # return just the names of the STATIC environment variables  (any without '$')
+        local key jqCmd
+        while read -r key; do
+            # shellcheck disable=SC2016
+            jqCmd="$(printf '.%s|test("%s|%s")' "$key" '\\$\\{' '\\$\\(' )"
+            [ "$(jq -r "$jqCmd" <<< "$ENV_JSON")" = 'false' ] && echo "$key"
+        done < <(jq -r 'keys[]' <<< "$ENV_JSON")
+    else
+      #INI file version
+        # return just the names of the STATIC environment variables  (any without '$')
+#        grep -vE '^\s*#|^\s*$' "$PROJECT_SETTINGS" | grep -Ev '\$\{|\$\(' | sed -E -e 's|^([^#=]+)=.*$|\1|' -e 's|^(.+):\s+'"'(.+)'"'\s*$|\1\\: \2|g'
+        grep -vE '^\s*#|^\s*$' "$PROJECT_SETTINGS" | grep -Ev '\$\{|\$\(' | sed -E -e 's|^([^#=:]+)[:=].*$|\1|'
+    fi
+}
+
+#--------------------------------------------------------------------------------
+function ci::getReplaceableParams()
+{
+    if [ "${USE_JQ:-1}" -eq 1 ]; then
+      #YAML file version
+        # return just the names of the DYNAMIC environment variables  (any with '$')
+        local key jqCmd
+        while read -r key; do
+            # shellcheck disable=SC2016
+            jqCmd="$(printf '.%s|test("%s|%s")' "$key" '\\$\\{' '\\$\\(' )"
+            [ "$(jq -r "$jqCmd" <<< "$ENV_JSON")" = 'true' ] && echo "$key"
+        done < <(jq -r 'keys[]' <<< "$ENV_JSON")
+    else
+      #INI file version
+        # return just the names of the DYNAMIC environment variables  (any with '$')
+#        grep -vE '^\s*#|^\s*$' "$PROJECT_SETTINGS" | grep -E '\$\{|\$\(' | sed -E -e 's|^([^#=]+)=.*$|\1|' -e 's|^(.+):\s+'"'(.+)'"'\s*$|\1\\: \2|g'
+        grep -vE '^\s*#|^\s*$' "$PROJECT_SETTINGS" | grep -E '\$\{|\$\(' | sed -E -e 's|^([^#=:]+)[:=].*$|\1|'
+    fi
+}
+
+#--------------------------------------------------------------------------------
 function ci::gitRepoName()
 {
   basename "$(git remote get-url origin)"
@@ -155,7 +246,7 @@ function ci::initialize()
 #      git remote get-url origin || exit
     } >/dev/null
 
-    export PROJECT_JSON USE_JQ
+    export DEP_JSON ENV_JSON PROJECT_JSON USE_JQ
     export ROOT_DIR="$(git rev-parse --show-toplevel)"
     export PROGRAM_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
     export PROGRAM_NAME="$(basename "${BASH_SOURCE[0]}" | sed 's|.sh$||')"
@@ -165,42 +256,67 @@ function ci::initialize()
 #    export USER_ID="${UID}:${GID}"
 
 
-    for CONTEXT in '.' 'ci' '..';do
-        PROJECT_SETTINGS="${ROOT_DIR}/${CONTEXT}/project.settings"
-        [ -f "$PROJECT_SETTINGS" ] && break
-        unset PROJECT_SETTINGS
-    done
-    [ "${PROJECT_SETTINGS:-}" ] || ci::die "No PROJECT_SETTINGS defined or unable to locate $PROJECT_SETTINGS"
-    export CONTEXT
-
+    if [ -z "${PROJECT_SETTINGS:-}" ]; then
+        for CONTEXT in '.' 'ci' '..';do
+            PROJECT_SETTINGS="${ROOT_DIR}/${CONTEXT}/project.settings"
+            [ -f "$PROJECT_SETTINGS" ] && break
+            unset PROJECT_SETTINGS
+        done
+        [ "${PROJECT_SETTINGS:-}" ] || ci::die "No PROJECT_SETTINGS defined or unable to locate $PROJECT_SETTINGS"
+        export CONTEXT
+        export PROJECT_SETTINGS
+    fi
     ci::checkForJQ
-    if [ "${USE_JQ:-1}" -eq 0  ]; then
-        [ "$(command -v jq)" ] || ci::die "jq: command not found. Please install 'jq' and continue..."
-        [ "$(command -v pip)" ] || ci::die "pip: command not found. Please install 'pip' and continue..."
-        [ "$(pip list 2>/dev/null | awk '/PyYAML/ {print $2}')" ] || ci::die "PyYAML => 5.3.1 not found. Please install PyYAML and continue..."
 
-        PROJECT_JSON="$(ci::settings_to_json "$PROJECT_SETTINGS")"
-        [ "$PROJECT_JSON" ] || ci::die "Unable to read $PROJECT_SETTINGS - perhaps it is not a valid YAML file."
+
+
+    if [ "${USE_JQ:-1}" -eq 1 ]; then
+        if [  "$(grep -csE '^\s*(env)|(dependencies):\s*$' "$PROJECT_SETTINGS")" -eq 0 ]; then
+            PROJECT_JSON="$(grep -E '^\s*[^#]' "$PROJECT_SETTINGS")"
+        else
+            PROJECT_JSON="$(ci::settings_to_json "$PROJECT_SETTINGS")"
+            [ "$PROJECT_JSON" ] || ci::die "Unable to read $PROJECT_SETTINGS - perhaps it is not a valid YAML file."
+
+            ENV_JSON="$(jq 'if has("env") then .env else null end' <<< "$PROJECT_JSON")"
+            [ "${ENV_JSON:-null}" = 'null' ] && unset ENV_JSON
+
+            DEP_JSON="$(jq 'if has("dependencies") then . else null end' <<< "$PROJECT_JSON")"
+            [ "${DEP_JSON:-null}" = 'null' ] && unset DEP_JSON
+        fi
     fi
 
+
+    if [ -z "${WORKSPACE}" ]; then
+        if [ "$DOCKER" = 'native' ]; then
+            WORKSPACE="$PROGRAM_DIR"
+        else
+            WORKSPACE="$(readlink -f "$(pwd)")"
+        fi
+        [ "$(basename "$WORKSPACE")" = 'ci' ] && WORKSPACE="$(dirname "$WORKSPACE")"
+    fi
+    # remove any trailing backslash
+    WORKSPACE="${WORKSPACE%/}"
+    cd "$WORKSPACE" ||:
+
+    export DOCKER_SECRET=${WORKSPACE}/.secret.json
     export HOSTNAME="$(hostname -f)"
     export WORK_DIR='/usr/local/service'
 
-    readonly CONTEXT GID HOSTNAME HOST_IPS PROGRAM_DIR PROGRAM_NAME PROJECT_SETTINGS ROOT_DIR USER_ID WORK_DIR
+    readonly CONTEXT DOCKER_SECRET GID HOSTNAME HOST_IPS PROGRAM_DIR PROGRAM_NAME PROJECT_SETTINGS ROOT_DIR WORK_DIR WORKSPACE
 }
 
 #--------------------------------------------------------------------------------
-function ci::kaniko_build()
-{
-    # Create image for Kafka consumer service
-    ci::set_dot_env
-    "${PROGRAM_DIR}/kaniko.sh"
+function ci::print_arg () {
+    arg=$1
+    #shellcheck disable=SC2086
+    eval argval=\"\$$arg\"
+    #shellcheck disable=SC2154
+    echo "$argval"
 }
 
 #--------------------------------------------------------------------------------
 function ci::set_dot_env()
 {
-    local -r envFile="${PROGRAM_DIR}/.env"
     local -a params=('CONTAINER_BUILD_HOST' 'CONTAINER_BUILD_TIME' 'CONTAINER_FINGERPRINT' 'CONTAINER_GIT_COMMIT' \
                      'CONTAINER_GIT_REFS' 'CONTAINER_GIT_URL' 'CONTAINER_ORIGIN' 'CONTAINER_TAG' 'HOST_IPS' )
     local -a env_params replaceables
@@ -225,9 +341,11 @@ function ci::set_dot_env()
         ci::exportParam "$param"
     done
 
+    local envFile="${PROGRAM_DIR}/.env"
+    [ -w "$envFile" ] || envFile='.env'
     {
         # read definitions from $PROJECT_SETTINGS
-        for param in "${params[@]}" "${env_params[@]}" "${replaceables[@]}"; do
+        for param in $(printf '%s\n' "${params[@]}" "${env_params[@]}" "${replaceables[@]}"| sort -u); do
             local val=''
             local prj_param=0
             if [[ " ${env_params[*]} " =~ ' '${param}' ' ]]; then
@@ -297,7 +415,7 @@ function ci::update_dependent_files()
     local dependency file json param repo
     local -i count idx
 
-    [ "${USE_JQ:-1}" -eq 0 ] || return 0
+    [ "${USE_JQ:-1}" -eq 1 ] || return 0
 
     local file param
     while read -r param; do
@@ -319,5 +437,3 @@ function ci::update_dependent_files()
 
 #    printf 'Updated %d dependent files\n' "$count"
 }
-
-#--------------------------------------------------------------------------------
