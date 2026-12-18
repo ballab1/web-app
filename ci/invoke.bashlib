@@ -1,42 +1,32 @@
 #!/bin/echo 'This script cannot be executabled directly. Please source from another script'
 
 #--------------------------------------------------------------------------------#
-#  functions for 'ci'
+#  functions for 'ci/invoke.sh'
 #--------------------------------------------------------------------------------#
 
 KANIKO_IMAGE="${DOCKER_REGISTRY}gcr.io/kaniko-project/executor:v1.24.0.debug"
 
 
 #--------------------------------------------------------------------------------
-function ci::build() {
-
-    {
-        ci::build_cmd "${1:-$DOCKER}"
-        ci::build_args "${2:-${CONTEXT}/.env}"
-        ci::build_params
-    }  | awk '{a[NR]=$0} END{print a[1]" \\"; for(i=2;i<NR;i++)print "  "a[i]" \\"; if(NR>1)print "  "a[NR]}'  2>&1
-}
-
-#--------------------------------------------------------------------------------
-function ci::build_args() {
+function invoke::build_args() {
 
     local -r context="${1:-${CONTEXT}/.env}"
 
     sed -E -e 's|^([^#=]+)=.*$|\1|' -e '/^(\s*#.*)*$/d' "$context" | \
     while read -r param; do
-        printf '%s %s \n' '--build-arg' "'$param=$(ci::print_arg "$param")'"
+        printf '%s %s \n' '--build-arg' "'$param=$(invoke::print_arg "$param")'"
     done
 }
 
 #--------------------------------------------------------------------------------
-function ci::build_cmd() {
+function invoke::build_cmd() {
 
     if [ "$1" = 'iskaniko' ]; then
         echo '/kaniko/executor'
     else
         # have to create a copy of DOCKER_SECRET
         # because some local environment permissions prevent access to original file
-        trap ci::exit_handler EXIT
+        trap invoke::exit_handler EXIT
 
         printf '%s \n' 'docker run ' \
                        '--rm' \
@@ -51,7 +41,7 @@ function ci::build_cmd() {
 }
 
 #--------------------------------------------------------------------------------
-function ci::build_params() {
+function invoke::build_params() {
     printf '%s \n' \
        '--cache=false' \
        '--insecure' \
@@ -75,35 +65,36 @@ function ci::build_params() {
 }
 
 #--------------------------------------------------------------------------------
-function ci::checkForJQ()
+function invoke::checkForJQ()
 {
-    if [ "${USE_JQ:-}" ]; then
-         return "$USE_JQ"
-
-     elif [ "$(which jq)" ]; then
-        [ "$(command -v jq)" ] || ci::die "jq: command not found. Please install 'jq' and continue..."
-        [ "$(command -v pip)" ] || ci::die "pip: command not found. Please install 'pip' and continue..."
-        [ "$(pip list 2>/dev/null | awk '/PyYAML/ {print $2}')" ] || ci::die "PyYAML => 5.3.1 not found. Please install PyYAML and continue..."
-        USE_JQ=1
+    if [ "${USE_JQ:-}" ] && [ "$(which jq)" ]; then
+         echo "$USE_JQ"
 
     else
-        local -i status
-        grep -qsE '^\s*FROM_BASE=' "$PROJECT_SETTINGS" && status=$? || status=$?
-        if [ "${status:-0}" -ne 0 ]; then
-            USE_JQ=1
-        else
-            USE_JQ=0
-            PROJECT_JSON="$(grep -E '^\s*[^#]' "$PROJECT_SETTINGS")"
-            [ "$PROJECT_JSON" ] || ci::die "Unable to read $PROJECT_SETTINGS - perhaps it is not a valid YAML or ini file."
-        fi
+        [ "$(command -v jq)" ] || invoke::die "jq: command not found. Please install 'jq' and continue..."
+        [ "$(command -v pip)" ] || invoke::die "pip: command not found. Please install 'pip' and continue..."
+        [ "$(pip list 2>/dev/null | awk '/PyYAML/ {print $2}')" ] || invoke::die "PyYAML => 5.3.1 not found. Please install PyYAML and continue..."
+        echo "1"
     fi
 
     return 0
 }
+
 #--------------------------------------------------------------------------------
-function ci::docker_compose()
+function invoke::cmdline() {
+    {
+        invoke::build_cmd "${1:-$DOCKER}"
+        invoke::build_args "${2:-${CONTEXT}/.env}"
+        invoke::build_params
+    }  | awk '{a[NR]=$0} END{print a[1]" \\"; for(i=2;i<NR;i++)print "  "a[i]" \\"; if(NR>1)print "  "a[NR]}'  2>&1
+}
+
+#--------------------------------------------------------------------------------
+function invoke::docker_compose()
 {
+    #shellcheck disable=SC2155
     local TARGET="$(grep -E '^TARGET=' .env | cut -d '=' -f 2 | sed -e "s|'||g")"
+    #shellcheck disable=SC2155
     local PREVIOUS="$(grep -E '^#PREVIOUS=' "${PROJECT_SETTINGS}" | awk '{print substr($0,11)}')"  # substr($0,10) renmoves '#PREVIOUS='
     eval "PREVIOUS=$($PREVIOUS)"
 
@@ -116,28 +107,29 @@ function ci::docker_compose()
         docker rmi "$PREVIOUS" ||:
         # update running image
         #shellcheck disable=SC2016
+        #shellcheck disable=SC2155
         local UPDATE_TAG="$(grep -E '^#UPDATE_TAG=' "${PROJECT_SETTINGS}" | awk '{print substr($0,13)}'| sed 's|${TARGET}|'"${TARGET}"'|' )"
         echo "$UPDATE_TAG"
-        echo "$($UPDATE_TAG)"
+        "$UPDATE_TAG"
     fi
     echo "Built: '${TARGET}'"
 }
 
 #--------------------------------------------------------------------------------
-function ci::die()
+function invoke::die()
 {
     printf 'ERROR: %s\n' "$@" >&2
     exit 1
 }
 
 #--------------------------------------------------------------------------------
-function ci::exit_handler() {
+function invoke::exit_handler() {
     # ensure we delete any files created
     [ -f "$DOCKER_SECRET" ] && rm "$DOCKER_SECRET"
 }
 
 #--------------------------------------------------------------------------------
-function ci::exportParam()
+function invoke::exportParam()
 {
     local -r param="${1:?}"
 
@@ -155,8 +147,9 @@ function ci::exportParam()
 }
 
 #--------------------------------------------------------------------------------
-function ci::gitBranch()
+function invoke::gitBranch()
 {
+    #shellcheck disable=SC2155
     local branch=$(git rev-parse --abbrev-ref HEAD)
     if [ "$branch" = 'HEAD' ]; then
         local -a branches
@@ -167,7 +160,7 @@ function ci::gitBranch()
                                 awk '{if(length($0)>0) {print $0}}')
         if [ "${#branches[0]}" -eq 0 ]; then
             git log -n8 --oneline --graph --abbrev-commit --decorate --all >&2
-            ci::die "***ERROR: failure to determine current branch for $(ci::gitRepoName). Most likely on a detached HEAD"'\n' 'warn'
+            invoke::die "***ERROR: failure to determine current branch for $(invoke::gitRepoName). Most likely on a detached HEAD"'\n' 'warn'
         fi
         branch="${branches[0]}"
     fi
@@ -177,7 +170,7 @@ function ci::gitBranch()
 
 #--------------------------------------------------------------------------------
 #shellcheck disable=SC2120
-function ci::getLatest()
+function invoke::getLatest()
 {
     local -r repo="${1:-}"
 
@@ -189,7 +182,7 @@ function ci::getLatest()
 }
 
 #--------------------------------------------------------------------------------
-function ci::getProjectParams()
+function invoke::getProjectParams()
 {
     if [ "${USE_JQ:-1}" -eq 1 ]; then
         # return just the names of the STATIC environment variables  (any without '$')
@@ -208,7 +201,7 @@ function ci::getProjectParams()
 }
 
 #--------------------------------------------------------------------------------
-function ci::getReplaceableParams()
+function invoke::getReplaceableParams()
 {
     if [ "${USE_JQ:-1}" -eq 1 ]; then
       #YAML file version
@@ -228,13 +221,13 @@ function ci::getReplaceableParams()
 }
 
 #--------------------------------------------------------------------------------
-function ci::gitRepoName()
+function invoke::gitRepoName()
 {
   basename "$(git remote get-url origin)"
 }
 
 #--------------------------------------------------------------------------------
-function ci::initialize()
+function invoke::initialize()
 {
     [ "${DEBUG:-0}" != 0 ] && set -x
 
@@ -246,10 +239,15 @@ function ci::initialize()
 #      git remote get-url origin || exit
     } >/dev/null
 
-    export DEP_JSON ENV_JSON PROJECT_JSON USE_JQ
+    declare -i USE_JQ
+    export DEP_JSON ENV_JSON USE_JQ
+    #shellcheck disable=SC2155
     export ROOT_DIR="$(git rev-parse --show-toplevel)"
+    #shellcheck disable=SC2155
     export PROGRAM_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+    #shellcheck disable=SC2155
     export PROGRAM_NAME="$(basename "${BASH_SOURCE[0]}" | sed 's|.sh$||')"
+    #shellcheck disable=SC2155
     export HOST_IPS="$(hostname -i)"
 #    export GID="$(id -g)"
 #    export UID="$(id -u)"
@@ -257,30 +255,41 @@ function ci::initialize()
 
 
     if [ -z "${PROJECT_SETTINGS:-}" ]; then
-        for CONTEXT in '.' 'ci' '..';do
+        for CONTEXT in '.' 'ci' '..'; do
             PROJECT_SETTINGS="${ROOT_DIR}/${CONTEXT}/project.settings"
             [ -f "$PROJECT_SETTINGS" ] && break
             unset PROJECT_SETTINGS
         done
-        [ "${PROJECT_SETTINGS:-}" ] || ci::die "No PROJECT_SETTINGS defined or unable to locate $PROJECT_SETTINGS"
+        [ "${PROJECT_SETTINGS:-}" ] || invoke::die "No PROJECT_SETTINGS defined or unable to locate $PROJECT_SETTINGS"
         export CONTEXT
         export PROJECT_SETTINGS
     fi
-    ci::checkForJQ
 
 
+    if [  "$(grep -csE '^\s*(env)|(dependencies):\s*$' "$PROJECT_SETTINGS")" -eq 0 ]; then
 
-    if [ "${USE_JQ:-1}" -eq 1 ]; then
-        if [  "$(grep -csE '^\s*(env)|(dependencies):\s*$' "$PROJECT_SETTINGS")" -eq 0 ]; then
+        local -i status
+        grep -qsE '^\s*FROM_BASE=' "$PROJECT_SETTINGS" && status=$? || status=$?
+        if [ "${status:-0}" -eq 0 ]; then
+            USE_JQ=0
             PROJECT_JSON="$(grep -E '^\s*[^#]' "$PROJECT_SETTINGS")"
+            [ "$PROJECT_JSON" ] || invoke::die "Unable to read $PROJECT_SETTINGS - perhaps it is not a valid YAML or ini file."
+        fi
+
+        ENV_JSON="$(grep -E '^\s*[^#]' "$PROJECT_SETTINGS")"
+
+    else
+        USE_JQ="$(invoke::checkForJQ)"
+        if [ "${USE_JQ:-1}" -ne 1 ]; then
+            invoke::die "Unable to read $PROJECT_SETTINGS - 'jq' is not available"
         else
-            PROJECT_JSON="$(ci::settings_to_json "$PROJECT_SETTINGS")"
-            [ "$PROJECT_JSON" ] || ci::die "Unable to read $PROJECT_SETTINGS - perhaps it is not a valid YAML file."
+            PROJECT_JSON="$(invoke::settings_to_json "$PROJECT_SETTINGS")"
+            [ "$PROJECT_JSON" ] || invoke::die "Unable to read $PROJECT_SETTINGS - perhaps it is not a valid YAML file."
 
             ENV_JSON="$(jq 'if has("env") then .env else null end' <<< "$PROJECT_JSON")"
             [ "${ENV_JSON:-null}" = 'null' ] && unset ENV_JSON
 
-            DEP_JSON="$(jq 'if has("dependencies") then . else null end' <<< "$PROJECT_JSON")"
+            DEP_JSON="$(jq 'if has("dependencies") then .dependencies else null end' <<< "$PROJECT_JSON")"
             [ "${DEP_JSON:-null}" = 'null' ] && unset DEP_JSON
         fi
     fi
@@ -298,15 +307,18 @@ function ci::initialize()
     WORKSPACE="${WORKSPACE%/}"
     cd "$WORKSPACE" ||:
 
+    #shellcheck disable=SC2155
     export DOCKER_SECRET=${WORKSPACE}/.secret.json
+    #shellcheck disable=SC2155
     export HOSTNAME="$(hostname -f)"
+    #shellcheck disable=SC2155
     export WORK_DIR='/usr/local/service'
 
     readonly CONTEXT DOCKER_SECRET GID HOSTNAME HOST_IPS PROGRAM_DIR PROGRAM_NAME PROJECT_SETTINGS ROOT_DIR WORK_DIR WORKSPACE
 }
 
 #--------------------------------------------------------------------------------
-function ci::print_arg () {
+function invoke::print_arg () {
     arg=$1
     #shellcheck disable=SC2086
     eval argval=\"\$$arg\"
@@ -315,30 +327,31 @@ function ci::print_arg () {
 }
 
 #--------------------------------------------------------------------------------
-function ci::set_dot_env()
+function invoke::set_dot_env()
 {
     local -a params=('CONTAINER_BUILD_HOST' 'CONTAINER_BUILD_TIME' 'CONTAINER_FINGERPRINT' 'CONTAINER_GIT_COMMIT' \
                      'CONTAINER_GIT_REFS' 'CONTAINER_GIT_URL' 'CONTAINER_ORIGIN' 'CONTAINER_TAG' 'HOST_IPS' )
     local -a env_params replaceables
-    mapfile -t env_params < <(ci::getProjectParams)
-    mapfile -t replaceables < <(ci::getReplaceableParams)
+    mapfile -t env_params < <(invoke::getProjectParams)
+    mapfile -t replaceables < <(invoke::getReplaceableParams)
     local -r origin="$(git describe --tags --always --dirty)"
-    local container_tag="$(ci::gitBranch)"
+    #shellcheck disable=SC2155
+    local container_tag="$(invoke::gitBranch)"
 
     # update (if needed) this project if we are on a developer branch
     if [[ $container_tag =~ HEAD|main|staging|integration ]]; then
         # get latest commit for this repo to use as container_tag (for others to reference)
         # shellcheck disable=SC2119
-        container_tag="$(ci::getLatest)"
+        container_tag="$(invoke::getLatest)"
     else
         container_tag="${container_tag//\//.}"
-        [ "${JENKINS_URL:-}" ] || ci::update_dependent_files   # only perform updates in local environment
+        [ "${JENKINS_URL:-}" ] || invoke::update_dependent_files   # only perform updates in local environment
     fi
 
     # read/setenv definitions from PROJECT_SETTINGS which are defined, but not containing any ENV references
     local param
     for param in "${env_params[@]}"; do
-        ci::exportParam "$param"
+        invoke::exportParam "$param"
     done
 
     local envFile="${PROGRAM_DIR}/.env"
@@ -378,7 +391,7 @@ function ci::set_dot_env()
 #                   1)
                     2)
                         # set REPLACEABLE vars from project settings
-                        ci::exportParam "$param"
+                        invoke::exportParam "$param"
                         ;;
                 esac
             fi
@@ -398,9 +411,11 @@ function ci::set_dot_env()
 }
 
 #--------------------------------------------------------------------------------
-function ci::settings_to_json()
+function invoke::settings_to_json()
 {
+    #shellcheck disable=SC2155
     local -r yamlFile=${1:?}
+    #shellcheck disable=SC2155
     local python="$(which python ||:)"
     [ "$python" ] || python="$(which python3 ||:)"
     if [ "$python" ]; then
@@ -410,7 +425,7 @@ function ci::settings_to_json()
 }
 
 #--------------------------------------------------------------------------------
-function ci::update_dependent_files()
+function invoke::update_dependent_files()
 {
     local dependency file json param repo
     local -i count idx
@@ -426,7 +441,7 @@ function ci::update_dependent_files()
             (( idx -= 1 ))
             dependency="$(jq -e ".[$idx]" <<< "$json")"
             repo="$(jq -er '.repo' <<< "$dependency")"
-            [ "${orgParm:-}" ] || eval 'export ${param}=$(ci::getLatest "$repo")'
+            [ "${orgParm:-}" ] || eval 'export ${param}=$(invoke::getLatest "$repo")'
             while read -r file; do
                 echo "updating '$file'"
                 envsubst '$'"$param" < "${file}.template" > "$file"

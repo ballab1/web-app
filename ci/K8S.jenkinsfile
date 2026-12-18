@@ -30,14 +30,14 @@ pipeline {
          stage('Generate environment for Build') {
             steps {
                 container(name: 'jnlp') {
-                    sh 'ci/build.sh -e'
+                    sh 'ci/invoke.sh --create_env'
                 }
             }
         }
          stage('Build Branch') {
             steps {
                 container(name: 'kaniko', shell: '/busybox/sh') {
-                    sh 'ci/kaniko.sh'
+                    sh 'ci/invoke.sh --kaniko'
                 }
             }
         }

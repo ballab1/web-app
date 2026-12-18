@@ -5,23 +5,23 @@ services:
       - ci/.env
     build:
       args:
-        BASE_TAG: $BASE_TAG
-        FROM_BASE: $FROM_BASE
+        BASE_TAG: "$BASE_TAG"
+        FROM_BASE: "$FROM_BASE"
       context: ..
       dockerfile: ci/Dockerfile
       labels:
-        container.build.time: $CONTAINER_BUILD_TIME
-        container.fingerprint: $CONTAINER_FINGERPRINT
-        container.git.refs: $CONTAINER_GIT_REFS
-        container.git.commit: $CONTAINER_GIT_COMMIT
-        container.git.url: $CONTAINER_GIT_URL
-        container.origin: $CONTAINER_ORIGIN
-        container.orginal.name: $CONTAINER_NAME
-        container.os: $CONTAINER_OS
-        container.parent: $CONTAINER_PARENT
+        container.build.time: "$CONTAINER_BUILD_TIME"
+        container.fingerprint: "$CONTAINER_FINGERPRINT"
+        container.git.refs: "$CONTAINER_GIT_REFS"
+        container.git.commit: "$CONTAINER_GIT_COMMIT"
+        container.git.url: "$CONTAINER_GIT_URL"
+        container.origin: "$CONTAINER_ORIGIN"
+        container.orginal.name: "$CONTAINER_NAME"
+        container.os: "$CONTAINER_OS"
+        container.parent: "$CONTAINER_PARENT"
     container_name: "${CONTAINER_NAME:-developer}"
     environment:
         HOSTNAME: "${CONTAINER_BUILD_HOST}"
         HOST_IPS: "${HOST_IPS}"
-        WORK_DIR: '/usr/local/utilities'
-    image: "${DOCKER_REGISTRY:-}alpine/${CONTAINER_NAME:?}:${CONTAINER_TAG:-latest}"
+        WORK_DIR: "${WORK_DIR}"
+    image: "${DOCKER_REGISTRY:-}${CONTAINER_OS}/${CONTAINER_NAME:?}:${CONTAINER_TAG:-latest}"
