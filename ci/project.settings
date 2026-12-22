@@ -21,7 +21,7 @@ env:
 
 dependencies:
     BUILD_VERSION:
-      - repo:  'https://github.com/ballab1/jenkins-agent.git'
+      - repo:  'https://github.com/ballab1/web-app.git'
         files:
-            - 'jenkins-pipeline.yaml'
+            - 'web-app.yaml'
 

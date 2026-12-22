@@ -4,5 +4,7 @@ node_modules
 archive
 web.json
 **/.env
-*log
+**/.build.args
+**/.secret.json
+**/*.log
 kaniko.args
